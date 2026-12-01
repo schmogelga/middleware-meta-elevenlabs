@@ -1,0 +1,13 @@
+# Blueprint for Render (optional). You can also create a Web Service manually
+# and set Language/Runtime to Docker with this repo's Dockerfile.
+services:
+  - type: web
+    name: middleware-meta-elevenlabs
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: META_VERIFY_TOKEN
+        sync: false
+      - key: META_APP_SECRET
+        sync: false

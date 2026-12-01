@@ -95,6 +95,21 @@ Official refs: [Create a webhook endpoint](https://developers.facebook.com/docum
 - Phases 3–5: ElevenLabs agent text round-trip  
 - Phases 6–7: audio  
 
+### Deploy on Render (Docker)
+
+The repo includes a multi-stage `Dockerfile` (Temurin 21 JDK build → JRE run) and optional `render.yaml`.
+
+1. In [Render](https://dashboard.render.com/) → **New** → **Web Service**.
+2. Connect this GitHub repo and select branch `main` (or the Phase 1 PR branch while testing).
+3. **Language / Runtime:** choose **Docker** (Render builds from the root `Dockerfile`).
+4. Set env vars (Dashboard → Environment):
+   - `META_VERIFY_TOKEN`
+   - `META_APP_SECRET`
+5. Deploy. Render injects `PORT`; the container listens on it (default 8080 locally).
+6. Meta **Callback URL:** `https://<your-service>.onrender.com/webhook`
+
+Health check path: `/health`. Or apply `render.yaml` as a Blueprint if you prefer infra-as-code.
+
 ### Commands
 
 | Command | Description |
@@ -102,3 +117,5 @@ Official refs: [Create a webhook endpoint](https://developers.facebook.com/docum
 | `./mvnw spring-boot:run` | Run Phase 1 webhook |
 | `./mvnw test` | Unit + MockMvc tests (signature, payload, routes) |
 | `./mvnw -DskipTests package` | Build executable JAR under `target/` |
+| `docker build -t middleware-meta-elevenlabs .` | Build the Render-ready image |
+| `docker run --rm -p 8080:8080 -e META_VERIFY_TOKEN=... -e META_APP_SECRET=... middleware-meta-elevenlabs` | Run the image locally |
