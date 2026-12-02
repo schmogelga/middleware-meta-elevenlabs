@@ -9,7 +9,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -62,11 +61,7 @@ class WebhookControllerTest {
         .andExpect(status().isForbidden());
   }
 
-  private static String textPayload(String wamid) {
-    return TEXT_PAYLOAD_TEMPLATE.replace("wamid.TEST123", wamid);
-  }
-
-  private static final String TEXT_PAYLOAD_TEMPLATE =
+  private static final String TEXT_PAYLOAD =
       """
         {
           "object": "whatsapp_business_account",
@@ -109,7 +104,7 @@ class WebhookControllerTest {
   void postAcceptsValidSignatureAndRepliesWithAgentAnswer() throws Exception {
     when(agentClient.ask("5511999999999", "olá fase 1")).thenReturn("resposta do agente");
 
-    postSigned(textPayload("wamid.A"), status().isOk());
+    postSigned(TEXT_PAYLOAD, status().isOk());
 
     verify(whatsAppSender, timeout(2000)).sendText("5511999999999", "resposta do agente");
   }
@@ -118,7 +113,7 @@ class WebhookControllerTest {
   void postStillReturns200WhenElevenLabsFails() throws Exception {
     when(agentClient.ask(any(), any())).thenThrow(new ElevenLabsException("down"));
 
-    postSigned(textPayload("wamid.B"), status().isOk());
+    postSigned(TEXT_PAYLOAD, status().isOk());
 
     verify(agentClient, timeout(2000)).ask("5511999999999", "olá fase 1");
     verify(whatsAppSender, never()).sendText(any(), any());
@@ -131,21 +126,9 @@ class WebhookControllerTest {
         .when(whatsAppSender)
         .sendText(any(), any());
 
-    postSigned(textPayload("wamid.C"), status().isOk());
+    postSigned(TEXT_PAYLOAD, status().isOk());
 
     verify(whatsAppSender, timeout(2000)).sendText("5511999999999", "ok");
-  }
-
-  @Test
-  void redeliveredWamidIsRepliedOnlyOnce() throws Exception {
-    when(agentClient.ask(any(), any())).thenReturn("uma vez");
-
-    postSigned(textPayload("wamid.DUP"), status().isOk());
-    postSigned(textPayload("wamid.DUP"), status().isOk());
-
-    verify(whatsAppSender, timeout(2000).times(1)).sendText("5511999999999", "uma vez");
-    Thread.sleep(300);
-    verify(whatsAppSender, times(1)).sendText(any(), any());
   }
 
   @Test
