@@ -1,0 +1,10 @@
+server:
+  port: ${PORT:8080}
+
+meta:
+  verify-token: ${META_VERIFY_TOKEN:}
+  app-secret: ${META_APP_SECRET:}
+
+logging:
+  level:
+    com.schmogelga.middleware: INFO
