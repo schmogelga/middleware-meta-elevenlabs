@@ -3,10 +3,13 @@ package com.schmogelga.middleware.webhook;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.schmogelga.middleware.config.MetaProperties;
+import com.schmogelga.middleware.reply.ReplyService;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,16 +28,22 @@ public class WebhookController {
   private final MetaSignatureValidator signatureValidator;
   private final WebhookPayloadParser payloadParser;
   private final ObjectMapper objectMapper;
+  private final ReplyService replyService;
+  private final Executor replyExecutor;
 
   public WebhookController(
       MetaProperties metaProperties,
       MetaSignatureValidator signatureValidator,
       WebhookPayloadParser payloadParser,
-      ObjectMapper objectMapper) {
+      ObjectMapper objectMapper,
+      ReplyService replyService,
+      @Qualifier("replyExecutor") Executor replyExecutor) {
     this.metaProperties = metaProperties;
     this.signatureValidator = signatureValidator;
     this.payloadParser = payloadParser;
     this.objectMapper = objectMapper;
+    this.replyService = replyService;
+    this.replyExecutor = replyExecutor;
   }
 
   /**
@@ -61,7 +70,8 @@ public class WebhookController {
 
   /**
    * POST /webhook — inbound events (messages, statuses).
-   * Phase 1: validate signature, log text messages, ack 200. No reply / no ElevenLabs.
+   * Validates signature, logs text messages, hands each one to the ElevenLabs -> WhatsApp reply
+   * flow (asynchronously) and always acks 200.
    */
   @PostMapping(value = "/webhook", consumes = MediaType.APPLICATION_JSON_VALUE)
   public ResponseEntity<Void> receive(
@@ -73,8 +83,7 @@ public class WebhookController {
       return ResponseEntity.status(401).build();
     }
 
-    // Ack immediately after signature check — Meta retries on slow/non-200 responses.
-    // Parsing/logging happens before return but stays in-process; keep it cheap for Phase 1.
+    // Ack stays cheap — Meta retries on slow/non-200 responses. Replies run on replyExecutor.
     try {
       JsonNode body = objectMapper.readTree(rawBody);
       List<InboundTextMessage> messages = payloadParser.extractInboundTextMessages(body);
@@ -85,6 +94,7 @@ public class WebhookController {
             msg.id(),
             msg.text(),
             msg.phoneNumberId());
+        dispatchReply(msg);
       }
       if (messages.isEmpty()) {
         log.info("[webhook] POST acknowledged (no text messages; statuses ignored)");
@@ -96,8 +106,16 @@ public class WebhookController {
     return ResponseEntity.ok().build();
   }
 
+  private void dispatchReply(InboundTextMessage msg) {
+    try {
+      replyExecutor.execute(() -> replyService.handle(msg));
+    } catch (RuntimeException e) {
+      log.error("[webhook] failed to schedule reply for message id={}", msg.id(), e);
+    }
+  }
+
   @GetMapping("/health")
   public Map<String, Object> health() {
-    return Map.of("ok", true, "phase", 1);
+    return Map.of("ok", true, "phase", 2);
   }
 }
