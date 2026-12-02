@@ -11,7 +11,7 @@ public class ElevenLabsProperties {
   private String agentId = "";
   private String baseUrl = "https://api.elevenlabs.io";
   private Duration responseTimeout = Duration.ofSeconds(30);
-  private Duration greetingGrace = Duration.ofSeconds(2);
+  private boolean textOnly = false;
 
   public String getApiKey() {
     return apiKey;
@@ -45,12 +45,12 @@ public class ElevenLabsProperties {
     this.responseTimeout = responseTimeout;
   }
 
-  public Duration getGreetingGrace() {
-    return greetingGrace;
+  public boolean isTextOnly() {
+    return textOnly;
   }
 
-  public void setGreetingGrace(Duration greetingGrace) {
-    this.greetingGrace = greetingGrace;
+  public void setTextOnly(boolean textOnly) {
+    this.textOnly = textOnly;
   }
 
   public boolean isConfigured() {

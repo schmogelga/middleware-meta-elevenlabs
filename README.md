@@ -12,14 +12,15 @@ Progressive phases — this repo currently implements **Phase 2**: receive Meta 
 
 ## Phase 2 — ElevenLabs agent reply
 
-`POST /webhook` still validates the signature and logs inbound text (unchanged), then — off the request thread — sends the text to the ElevenLabs agent (signed URL + text-only WebSocket, one turn per message) and replies with `POST /{WHATSAPP_PHONE_NUMBER_ID}/messages` (`messaging_product: "whatsapp"`, `Authorization: Bearer $WHATSAPP_ACCESS_TOKEN`). The only override requested is `conversation.text_only`; if the agent config rejects it (close 1008), the client retries once with no override. The agent's greeting is discarded, only the reply to the user message is sent to WhatsApp. ElevenLabs/Graph failures are logged and the webhook still answers **200**.
+`POST /webhook` still validates the signature and logs inbound text (unchanged), then — off the request thread — sends the text to the ElevenLabs agent (signed URL + WebSocket, one turn per message) and replies with `POST /{WHATSAPP_PHONE_NUMBER_ID}/messages` (`messaging_product: "whatsapp"`, `Authorization: Bearer $WHATSAPP_ACCESS_TOKEN`). The WebSocket init is `{"type":"conversation_initiation_client_data"}` followed immediately by the `user_message` (the conversation is started by the WhatsApp message; the middleware never waits for an initial agent greeting). One WebSocket (one conversation) per message, no retry. `ELEVENLABS_TEXT_ONLY=true` adds `conversation_config_override.conversation.text_only=true` (default **false**; if the agent config rejects it, ElevenLabs closes with 1008, the error is logged and the session is not reopened). ElevenLabs/Graph failures are logged and the webhook still answers **200**.
 
 | Variable | Description |
 | --- | --- |
 | `WHATSAPP_ACCESS_TOKEN` | Graph API access token (use a System User permanent token for real use) |
 | `WHATSAPP_PHONE_NUMBER_ID` | Business phone number ID used in the `/messages` path |
 | `ELEVENLABS_API_KEY` | ElevenLabs API key (server-side only) |
-| `ELEVENLABS_AGENT_ID` | Agent ID. The agent's own configured first message is used (no override is sent) |
+| `ELEVENLABS_AGENT_ID` | Agent ID. No `first_message` override is ever sent |
+| `ELEVENLABS_TEXT_ONLY` | Optional, default `false`. When `true`, init includes only `text_only` |
 
 Manual test: send a text from your phone to the Business number → logs show `[webhook] inbound text ...` then `[reply] sent reply ...` → the agent's answer arrives in WhatsApp.
 

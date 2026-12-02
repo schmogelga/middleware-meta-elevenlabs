@@ -12,6 +12,7 @@ whatsapp:
 elevenlabs:
   api-key: ${ELEVENLABS_API_KEY:}
   agent-id: ${ELEVENLABS_AGENT_ID:}
+  text-only: ${ELEVENLABS_TEXT_ONLY:false}
 
 logging:
   level:
