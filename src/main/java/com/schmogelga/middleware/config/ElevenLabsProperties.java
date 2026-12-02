@@ -12,6 +12,7 @@ public class ElevenLabsProperties {
   private String baseUrl = "https://api.elevenlabs.io";
   private Duration responseTimeout = Duration.ofSeconds(30);
   private boolean textOnly = false;
+  private Duration sessionIdleTimeout = Duration.ofMinutes(15);
 
   public String getApiKey() {
     return apiKey;
@@ -51,6 +52,14 @@ public class ElevenLabsProperties {
 
   public void setTextOnly(boolean textOnly) {
     this.textOnly = textOnly;
+  }
+
+  public Duration getSessionIdleTimeout() {
+    return sessionIdleTimeout;
+  }
+
+  public void setSessionIdleTimeout(Duration sessionIdleTimeout) {
+    this.sessionIdleTimeout = sessionIdleTimeout;
   }
 
   public boolean isConfigured() {

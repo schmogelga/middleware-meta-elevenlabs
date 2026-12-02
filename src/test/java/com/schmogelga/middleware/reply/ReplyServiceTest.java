@@ -24,7 +24,7 @@ class ReplyServiceTest {
 
   @Test
   void sendsAgentAnswerToSameNumber() {
-    when(agent.ask("oi")).thenReturn("olá, tudo bem?");
+    when(agent.ask("5511999999999", "oi")).thenReturn("olá, tudo bem?");
 
     service.handle(msg);
 
@@ -33,7 +33,7 @@ class ReplyServiceTest {
 
   @Test
   void elevenLabsFailureIsSwallowedAndNothingIsSent() {
-    when(agent.ask("oi")).thenThrow(new ElevenLabsException("boom"));
+    when(agent.ask("5511999999999", "oi")).thenThrow(new ElevenLabsException("boom"));
 
     assertThatCode(() -> service.handle(msg)).doesNotThrowAnyException();
     verify(sender, never()).sendText(any(), any());
@@ -41,7 +41,7 @@ class ReplyServiceTest {
 
   @Test
   void graphApiFailureIsSwallowed() {
-    when(agent.ask("oi")).thenReturn("resposta");
+    when(agent.ask("5511999999999", "oi")).thenReturn("resposta");
     org.mockito.Mockito.doThrow(new WhatsAppSendException("401"))
         .when(sender)
         .sendText("5511999999999", "resposta");

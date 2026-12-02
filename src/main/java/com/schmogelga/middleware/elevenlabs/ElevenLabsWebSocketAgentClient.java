@@ -13,26 +13,44 @@ import java.net.http.HttpResponse;
 import java.net.http.WebSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * One text turn against an ElevenLabs agent: fetches a signed URL (API key stays server-side),
- * opens the agent WebSocket, sends the init message followed immediately by the user message and
- * returns the first {@code agent_response}. One WebSocket (one conversation) per call; no retry.
- * {@code text_only} is requested as an override only when {@code elevenlabs.text-only} is true.
+ * Keeps one ElevenLabs agent WebSocket (conversation) open per conversation key (the sender's
+ * wa_id). The first message of a key fetches a signed URL, opens the socket and sends the init;
+ * later messages reuse the socket and send only {@code user_message}. Calls for the same key are
+ * serialized; different keys run in parallel. Sessions close after {@code
+ * elevenlabs.session-idle-timeout} of inactivity and are lost on restart. If a reused socket is
+ * found dead, one fresh session is opened transparently for that message. Failed turns (timeout,
+ * agent error, rejected init) discard the session so later turns start clean.
  */
 @Component
-public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
+public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient, AutoCloseable {
+
+  private static final Logger log = LoggerFactory.getLogger(ElevenLabsWebSocketAgentClient.class);
 
   private final ElevenLabsProperties properties;
   private final ObjectMapper objectMapper;
   private final HttpClient httpClient =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+  private final Map<String, Entry> entries = new ConcurrentHashMap<>();
+  private ScheduledExecutorService sweeper;
+
+  private static final class Entry {
+    final ReentrantLock lock = new ReentrantLock(true);
+    AgentSession session;
+    volatile long lastUsedNanos = System.nanoTime();
+  }
 
   public ElevenLabsWebSocketAgentClient(ElevenLabsProperties properties, ObjectMapper objectMapper) {
     this.properties = properties;
@@ -40,38 +58,148 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
   }
 
   @Override
-  public String ask(String userText) {
+  public String ask(String conversationKey, String userText) {
     if (!properties.isConfigured()) {
       throw new ElevenLabsException("ELEVENLABS_API_KEY / ELEVENLABS_AGENT_ID not configured");
     }
+    ensureSweeper();
+    while (true) {
+      Entry entry = entries.computeIfAbsent(conversationKey, k -> new Entry());
+      entry.lock.lock();
+      try {
+        if (entries.get(conversationKey) != entry) {
+          continue;
+        }
+        return askLocked(conversationKey, entry, userText);
+      } finally {
+        entry.lastUsedNanos = System.nanoTime();
+        entry.lock.unlock();
+      }
+    }
+  }
 
-    URI signedUrl = fetchSignedUrl();
-    CompletableFuture<String> reply = new CompletableFuture<>();
-    WebSocket ws = null;
+  private String askLocked(String key, Entry entry, String userText) {
+    AgentSession session = entry.session;
+    if (session != null && (!session.isOpen() || isIdle(entry))) {
+      session.close();
+      entry.session = null;
+      session = null;
+    }
+
+    boolean reused = session != null;
+    if (!reused) {
+      session = open();
+      entry.session = session;
+    }
+
     try {
-      ws =
+      return session.ask(userText, reused ? null : initPayload(), properties.getResponseTimeout());
+    } catch (ConnectionLostException e) {
+      session.close();
+      entry.session = null;
+      if (!reused) {
+        throw e;
+      }
+      log.warn("[elevenlabs] reused session lost for key={} ({}); opening a new one", key, e.getMessage());
+      return askOnFreshSession(entry, userText);
+    } catch (ElevenLabsException e) {
+      session.close();
+      entry.session = null;
+      throw e;
+    }
+  }
+
+  private String askOnFreshSession(Entry entry, String userText) {
+    AgentSession fresh = open();
+    entry.session = fresh;
+    try {
+      return fresh.ask(userText, initPayload(), properties.getResponseTimeout());
+    } catch (ElevenLabsException e) {
+      fresh.close();
+      entry.session = null;
+      throw e;
+    }
+  }
+
+  private boolean isIdle(Entry entry) {
+    return System.nanoTime() - entry.lastUsedNanos > properties.getSessionIdleTimeout().toNanos();
+  }
+
+  private AgentSession open() {
+    URI signedUrl = fetchSignedUrl();
+    AgentSession session = new AgentSession(objectMapper);
+    try {
+      WebSocket ws =
           httpClient
               .newWebSocketBuilder()
               .connectTimeout(Duration.ofSeconds(10))
-              .buildAsync(signedUrl, new AgentListener(userText, reply))
+              .buildAsync(signedUrl, session)
               .get(15, TimeUnit.SECONDS);
-      return reply.get(properties.getResponseTimeout().toMillis(), TimeUnit.MILLISECONDS);
+      session.attach(ws);
+      return session;
     } catch (TimeoutException e) {
-      throw new ElevenLabsException("Timed out waiting for agent response");
+      throw new ElevenLabsException("Timed out opening WebSocket");
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new ElevenLabsException("Interrupted while waiting for agent response");
+      throw new ElevenLabsException("Interrupted while opening WebSocket");
     } catch (ExecutionException e) {
       Throwable cause = e.getCause() != null ? e.getCause() : e;
-      if (cause instanceof ElevenLabsException ex) {
-        throw ex;
-      }
       throw new ElevenLabsException("WebSocket failure: " + cause.getClass().getSimpleName());
-    } finally {
-      if (ws != null) {
-        ws.sendClose(WebSocket.NORMAL_CLOSURE, "done");
-      }
     }
+  }
+
+  private synchronized void ensureSweeper() {
+    if (sweeper != null) {
+      return;
+    }
+    sweeper =
+        Executors.newSingleThreadScheduledExecutor(
+            r -> {
+              Thread t = new Thread(r, "elevenlabs-session-sweeper");
+              t.setDaemon(true);
+              return t;
+            });
+    long periodMs =
+        Math.max(50, Math.min(30_000, properties.getSessionIdleTimeout().toMillis() / 4));
+    sweeper.scheduleWithFixedDelay(this::sweep, periodMs, periodMs, TimeUnit.MILLISECONDS);
+  }
+
+  private void sweep() {
+    try {
+      for (Map.Entry<String, Entry> item : entries.entrySet()) {
+        Entry entry = item.getValue();
+        if (!isIdle(entry) || !entry.lock.tryLock()) {
+          continue;
+        }
+        try {
+          if (entries.get(item.getKey()) == entry && isIdle(entry)) {
+            if (entry.session != null) {
+              entry.session.close();
+              log.info("[elevenlabs] idle session closed key={}", item.getKey());
+            }
+            entry.session = null;
+            entries.remove(item.getKey(), entry);
+          }
+        } finally {
+          entry.lock.unlock();
+        }
+      }
+    } catch (RuntimeException e) {
+      log.error("[elevenlabs] idle sweep failed", e);
+    }
+  }
+
+  @Override
+  public synchronized void close() {
+    if (sweeper != null) {
+      sweeper.shutdownNow();
+    }
+    entries.values().forEach(e -> {
+      if (e.session != null) {
+        e.session.close();
+      }
+    });
+    entries.clear();
   }
 
   private URI fetchSignedUrl() {
@@ -117,83 +245,5 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
       init.putObject("conversation_config_override").putObject("conversation").put("text_only", true);
     }
     return init;
-  }
-
-  private final class AgentListener implements WebSocket.Listener {
-
-    private final String userText;
-    private final CompletableFuture<String> reply;
-    private final StringBuilder buffer = new StringBuilder();
-    private final Object sendLock = new Object();
-    private CompletableFuture<?> sendChain = CompletableFuture.completedFuture(null);
-
-    AgentListener(String userText, CompletableFuture<String> reply) {
-      this.userText = userText;
-      this.reply = reply;
-    }
-
-    private void send(WebSocket webSocket, String json) {
-      synchronized (sendLock) {
-        sendChain = sendChain.handle((r, t) -> null).thenCompose(v -> webSocket.sendText(json, true));
-      }
-    }
-
-    @Override
-    public void onOpen(WebSocket webSocket) {
-      send(webSocket, initPayload().toString());
-      send(
-          webSocket,
-          objectMapper.createObjectNode().put("type", "user_message").put("text", userText).toString());
-      webSocket.request(1);
-    }
-
-    @Override
-    public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
-      buffer.append(data);
-      if (last) {
-        String message = buffer.toString();
-        buffer.setLength(0);
-        handle(webSocket, message);
-      }
-      webSocket.request(1);
-      return null;
-    }
-
-    private void handle(WebSocket webSocket, String message) {
-      try {
-        JsonNode node = objectMapper.readTree(message);
-        switch (node.path("type").asText()) {
-          case "ping" -> {
-            ObjectNode pong = objectMapper.createObjectNode().put("type", "pong");
-            pong.set("event_id", node.path("ping_event").path("event_id"));
-            send(webSocket, pong.toString());
-          }
-          case "agent_response" -> {
-            String text = node.path("agent_response_event").path("agent_response").asText("");
-            if (!text.isBlank()) {
-              reply.complete(text);
-            }
-          }
-          case "error" -> reply.completeExceptionally(
-              new ElevenLabsException("Agent error event: " + node));
-          default -> {}
-        }
-      } catch (IOException e) {
-        reply.completeExceptionally(new ElevenLabsException("Invalid JSON from agent socket"));
-      }
-    }
-
-    @Override
-    public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-      reply.completeExceptionally(
-          new ElevenLabsException("Socket closed before response: " + statusCode + " " + reason));
-      return null;
-    }
-
-    @Override
-    public void onError(WebSocket webSocket, Throwable error) {
-      reply.completeExceptionally(
-          new ElevenLabsException("WebSocket error: " + error.getClass().getSimpleName()));
-    }
   }
 }

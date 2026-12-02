@@ -13,6 +13,7 @@ elevenlabs:
   api-key: ${ELEVENLABS_API_KEY:}
   agent-id: ${ELEVENLABS_AGENT_ID:}
   text-only: ${ELEVENLABS_TEXT_ONLY:false}
+  session-idle-timeout: ${ELEVENLABS_SESSION_IDLE_TIMEOUT:15m}
 
 logging:
   level:

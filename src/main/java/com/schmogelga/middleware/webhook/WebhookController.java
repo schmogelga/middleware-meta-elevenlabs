@@ -3,13 +3,12 @@ package com.schmogelga.middleware.webhook;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.schmogelga.middleware.config.MetaProperties;
+import com.schmogelga.middleware.reply.PerKeySerialExecutor;
 import com.schmogelga.middleware.reply.ReplyService;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -29,7 +28,8 @@ public class WebhookController {
   private final WebhookPayloadParser payloadParser;
   private final ObjectMapper objectMapper;
   private final ReplyService replyService;
-  private final Executor replyExecutor;
+  private final PerKeySerialExecutor replyExecutor;
+  private final MessageDeduplicator deduplicator;
 
   public WebhookController(
       MetaProperties metaProperties,
@@ -37,13 +37,15 @@ public class WebhookController {
       WebhookPayloadParser payloadParser,
       ObjectMapper objectMapper,
       ReplyService replyService,
-      @Qualifier("replyExecutor") Executor replyExecutor) {
+      PerKeySerialExecutor replyExecutor,
+      MessageDeduplicator deduplicator) {
     this.metaProperties = metaProperties;
     this.signatureValidator = signatureValidator;
     this.payloadParser = payloadParser;
     this.objectMapper = objectMapper;
     this.replyService = replyService;
     this.replyExecutor = replyExecutor;
+    this.deduplicator = deduplicator;
   }
 
   /**
@@ -107,8 +109,12 @@ public class WebhookController {
   }
 
   private void dispatchReply(InboundTextMessage msg) {
+    if (!deduplicator.firstSeen(msg.id())) {
+      log.info("[webhook] duplicate message id={} ignored", msg.id());
+      return;
+    }
     try {
-      replyExecutor.execute(() -> replyService.handle(msg));
+      replyExecutor.execute(msg.from(), () -> replyService.handle(msg));
     } catch (RuntimeException e) {
       log.error("[webhook] failed to schedule reply for message id={}", msg.id(), e);
     }

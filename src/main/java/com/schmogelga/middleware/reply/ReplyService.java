@@ -25,7 +25,7 @@ public class ReplyService {
   public void handle(InboundTextMessage msg) {
     String answer;
     try {
-      answer = agentClient.ask(msg.text());
+      answer = agentClient.ask(msg.from(), msg.text());
     } catch (Exception e) {
       log.error("[reply] ElevenLabs failed for message id={}: {}", msg.id(), e.getMessage());
       return;
