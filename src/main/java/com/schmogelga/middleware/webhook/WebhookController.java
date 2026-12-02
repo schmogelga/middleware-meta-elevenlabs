@@ -29,7 +29,6 @@ public class WebhookController {
   private final ObjectMapper objectMapper;
   private final ReplyService replyService;
   private final PerKeySerialExecutor replyExecutor;
-  private final MessageDeduplicator deduplicator;
 
   public WebhookController(
       MetaProperties metaProperties,
@@ -37,15 +36,13 @@ public class WebhookController {
       WebhookPayloadParser payloadParser,
       ObjectMapper objectMapper,
       ReplyService replyService,
-      PerKeySerialExecutor replyExecutor,
-      MessageDeduplicator deduplicator) {
+      PerKeySerialExecutor replyExecutor) {
     this.metaProperties = metaProperties;
     this.signatureValidator = signatureValidator;
     this.payloadParser = payloadParser;
     this.objectMapper = objectMapper;
     this.replyService = replyService;
     this.replyExecutor = replyExecutor;
-    this.deduplicator = deduplicator;
   }
 
   /**
@@ -109,10 +106,6 @@ public class WebhookController {
   }
 
   private void dispatchReply(InboundTextMessage msg) {
-    if (!deduplicator.firstSeen(msg.id())) {
-      log.info("[webhook] duplicate message id={} ignored", msg.id());
-      return;
-    }
     try {
       replyExecutor.execute(msg.from(), () -> replyService.handle(msg));
     } catch (RuntimeException e) {

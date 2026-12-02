@@ -25,8 +25,6 @@ Progressive phases — this repo currently implements **Phase 2**: receive Meta 
 - **Sessions live only in memory: any restart/redeploy/spin-down of the Render service drops all sessions and the next message of each number starts a new conversation.** The same applies to a single instance only; running several instances would split a number's conversation.
 - `ELEVENLABS_TEXT_ONLY=true` adds `conversation_config_override.conversation.text_only=true` to the init (default **false**; if the agent config rejects it, ElevenLabs closes with 1008 and the error is logged).
 
-**Deduplication.** Meta redeliveries of the same `wamid` within ~10 minutes (`webhook.dedup-ttl`, default `10m`) are logged (`duplicate message id=... ignored`) and not replied to again. The cache is in memory and is lost on restart.
-
 | Variable | Description |
 | --- | --- |
 | `WHATSAPP_ACCESS_TOKEN` | Graph API access token (use a System User permanent token for real use) |
