@@ -36,6 +36,7 @@ class ElevenLabsWebSocketAgentClientTest {
     props.setAgentId("agent_123");
     props.setBaseUrl(server.url("/").toString().replaceAll("/$", ""));
     props.setResponseTimeout(Duration.ofSeconds(5));
+    props.setGreetingGrace(Duration.ofMillis(300));
   }
 
   @AfterEach
@@ -51,7 +52,14 @@ class ElevenLabsWebSocketAgentClientTest {
             .setBody("{\"signed_url\":\"" + wsUrl + "\"}"));
   }
 
-  private WebSocketListener agentListener(String answer, boolean replyToUserMessage) {
+  private static String agentResponse(String text) {
+    return "{\"type\":\"agent_response\",\"agent_response_event\":{\"agent_response\":\""
+        + text
+        + "\",\"event_id\":2}}";
+  }
+
+  private WebSocketListener agentListener(
+      String answer, boolean replyToUserMessage, String greeting, boolean rejectTextOnly) {
     return new WebSocketListener() {
       @Override
       public void onMessage(WebSocket ws, String text) {
@@ -60,13 +68,14 @@ class ElevenLabsWebSocketAgentClientTest {
           JsonNode node = mapper.readTree(text);
           String type = node.path("type").asText();
           if ("conversation_initiation_client_data".equals(type)) {
+            if (rejectTextOnly && node.has("conversation_config_override")) {
+              ws.close(1008, "Override for field 'text_only' is not allowed by config.");
+              return;
+            }
             ws.send("{\"type\":\"conversation_initiation_metadata\",\"conversation_initiation_metadata_event\":{}}");
           } else if ("user_message".equals(type) && replyToUserMessage) {
             ws.send("{\"type\":\"ping\",\"ping_event\":{\"event_id\":7}}");
-            ws.send(
-                "{\"type\":\"agent_response\",\"agent_response_event\":{\"agent_response\":\""
-                    + answer
-                    + "\",\"event_id\":2}}");
+            ws.send(agentResponse(answer));
           }
         } catch (Exception e) {
           throw new IllegalStateException(e);
@@ -86,7 +95,7 @@ class ElevenLabsWebSocketAgentClientTest {
   @Test
   void returnsAgentResponseInTextOnlyMode() throws Exception {
     enqueueSignedUrl();
-    server.enqueue(new MockResponse().withWebSocketUpgrade(agentListener("Olá, posso ajudar?", true)));
+    server.enqueue(new MockResponse().withWebSocketUpgrade(agentListener("Olá, posso ajudar?", true, "Oi! Sou o assistente.", false)));
 
     String answer = new ElevenLabsWebSocketAgentClient(props, mapper).ask("oi");
 
@@ -100,12 +109,31 @@ class ElevenLabsWebSocketAgentClientTest {
     JsonNode init = mapper.readTree(clientMessages.poll(1, TimeUnit.SECONDS));
     assertThat(init.path("type").asText()).isEqualTo("conversation_initiation_client_data");
     assertThat(init.at("/conversation_config_override/conversation/text_only").asBoolean()).isTrue();
+    assertThat(init.toString()).doesNotContain("first_message");
+    assertThat(init.path("conversation_config_override").path("agent").isMissingNode()).isTrue();
     JsonNode userMessage = mapper.readTree(clientMessages.poll(1, TimeUnit.SECONDS));
     assertThat(userMessage.path("type").asText()).isEqualTo("user_message");
     assertThat(userMessage.path("text").asText()).isEqualTo("oi");
     JsonNode pong = mapper.readTree(clientMessages.poll(1, TimeUnit.SECONDS));
     assertThat(pong.path("type").asText()).isEqualTo("pong");
     assertThat(pong.path("event_id").asInt()).isEqualTo(7);
+  }
+
+  @Test
+  void retriesWithoutOverrideWhenTextOnlyIsRejected() throws Exception {
+    enqueueSignedUrl();
+    server.enqueue(new MockResponse().withWebSocketUpgrade(agentListener("x", true, null, true)));
+    server.enqueue(new MockResponse().withWebSocketUpgrade(agentListener("resposta", true, null, true)));
+
+    String answer = new ElevenLabsWebSocketAgentClient(props, mapper).ask("oi");
+
+    assertThat(answer).isEqualTo("resposta");
+    JsonNode first = mapper.readTree(clientMessages.poll(1, TimeUnit.SECONDS));
+    assertThat(first.has("conversation_config_override")).isTrue();
+    JsonNode second = mapper.readTree(clientMessages.poll(1, TimeUnit.SECONDS));
+    assertThat(second.toString())
+        .isEqualTo("{\"type\":\"conversation_initiation_client_data\"}");
+    assertThat(server.getRequestCount()).isEqualTo(3);
   }
 
   @Test
@@ -122,7 +150,7 @@ class ElevenLabsWebSocketAgentClientTest {
   void timesOutWhenAgentNeverAnswers() {
     props.setResponseTimeout(Duration.ofMillis(500));
     enqueueSignedUrl();
-    server.enqueue(new MockResponse().withWebSocketUpgrade(agentListener("unused", false)));
+    server.enqueue(new MockResponse().withWebSocketUpgrade(agentListener("unused", false, null, false)));
 
     assertThatThrownBy(() -> new ElevenLabsWebSocketAgentClient(props, mapper).ask("oi"))
         .isInstanceOf(ElevenLabsException.class)

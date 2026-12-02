@@ -18,15 +18,20 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
  * One text turn against an ElevenLabs agent: fetches a signed URL (API key stays server-side),
- * opens the agent WebSocket in text-only mode, sends the user message and returns the first
- * {@code agent_response}.
+ * opens the agent WebSocket in text-only mode, sends the user message and returns the agent's
+ * answer. Only {@code text_only} is requested as an override (falling back to no override if the
+ * agent config rejects it); the agent's own greeting is discarded.
  */
 @Component
 public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
+
+  private static final Logger log = LoggerFactory.getLogger(ElevenLabsWebSocketAgentClient.class);
 
   private final ElevenLabsProperties properties;
   private final ObjectMapper objectMapper;
@@ -45,6 +50,15 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
     }
 
     URI signedUrl = fetchSignedUrl();
+    try {
+      return converse(signedUrl, userText, true);
+    } catch (OverrideRejectedException e) {
+      log.warn("[elevenlabs] text_only override rejected by agent config; retrying without overrides");
+      return converse(signedUrl, userText, false);
+    }
+  }
+
+  private String converse(URI signedUrl, String userText, boolean textOnly) {
     CompletableFuture<String> reply = new CompletableFuture<>();
     WebSocket ws = null;
     try {
@@ -52,7 +66,7 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
           httpClient
               .newWebSocketBuilder()
               .connectTimeout(Duration.ofSeconds(10))
-              .buildAsync(signedUrl, new AgentListener(userText, reply))
+              .buildAsync(signedUrl, new AgentListener(userText, textOnly, reply))
               .get(15, TimeUnit.SECONDS);
       return reply.get(properties.getResponseTimeout().toMillis(), TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
@@ -104,25 +118,62 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
     }
   }
 
+  private static final class OverrideRejectedException extends ElevenLabsException {
+    OverrideRejectedException(String message) {
+      super(message);
+    }
+  }
+
+  /**
+   * Init payload: {@code {"type":"conversation_initiation_client_data"}} plus, only when {@code
+   * textOnly}, {@code "conversation_config_override":{"conversation":{"text_only":true}}}. Nothing
+   * else is overridden (first message etc. come from the agent configuration).
+   */
+  ObjectNode initPayload(boolean textOnly) {
+    ObjectNode init = objectMapper.createObjectNode().put("type", "conversation_initiation_client_data");
+    if (textOnly) {
+      init.putObject("conversation_config_override").putObject("conversation").put("text_only", true);
+    }
+    return init;
+  }
+
   private final class AgentListener implements WebSocket.Listener {
 
     private final String userText;
+    private final boolean textOnly;
     private final CompletableFuture<String> reply;
     private final StringBuilder buffer = new StringBuilder();
+    private final Object sendLock = new Object();
+    private CompletableFuture<?> sendChain = CompletableFuture.completedFuture(null);
     private boolean userMessageSent;
 
-    AgentListener(String userText, CompletableFuture<String> reply) {
+    AgentListener(String userText, boolean textOnly, CompletableFuture<String> reply) {
       this.userText = userText;
+      this.textOnly = textOnly;
       this.reply = reply;
+    }
+
+    private void send(WebSocket webSocket, String json) {
+      synchronized (sendLock) {
+        sendChain = sendChain.handle((r, t) -> null).thenCompose(v -> webSocket.sendText(json, true));
+      }
+    }
+
+    private void sendUserMessageOnce(WebSocket webSocket) {
+      synchronized (sendLock) {
+        if (userMessageSent) {
+          return;
+        }
+        userMessageSent = true;
+      }
+      send(
+          webSocket,
+          objectMapper.createObjectNode().put("type", "user_message").put("text", userText).toString());
     }
 
     @Override
     public void onOpen(WebSocket webSocket) {
-      ObjectNode init = objectMapper.createObjectNode().put("type", "conversation_initiation_client_data");
-      ObjectNode override = init.putObject("conversation_config_override");
-      override.putObject("conversation").put("text_only", true);
-      override.putObject("agent").put("first_message", "");
-      webSocket.sendText(init.toString(), true);
+      send(webSocket, initPayload(textOnly).toString());
       webSocket.request(1);
     }
 
@@ -142,31 +193,32 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
       try {
         JsonNode node = objectMapper.readTree(message);
         switch (node.path("type").asText()) {
-          case "conversation_initiation_metadata" -> {
-            if (!userMessageSent) {
-              userMessageSent = true;
-              webSocket.sendText(
-                  objectMapper
-                      .createObjectNode()
-                      .put("type", "user_message")
-                      .put("text", userText)
-                      .toString(),
-                  true);
-            }
-          }
+          case "conversation_initiation_metadata" ->
+              // The agent may greet first (configured first message). Wait briefly for it so it is
+              // not mistaken for the answer, then send the user message either way.
+              CompletableFuture.runAsync(
+                  () -> sendUserMessageOnce(webSocket),
+                  CompletableFuture.delayedExecutor(
+                      properties.getGreetingGrace().toMillis(), TimeUnit.MILLISECONDS));
           case "ping" -> {
             ObjectNode pong = objectMapper.createObjectNode().put("type", "pong");
             pong.set("event_id", node.path("ping_event").path("event_id"));
-            webSocket.sendText(pong.toString(), true);
+            send(webSocket, pong.toString());
           }
           case "agent_response" -> {
             String text = node.path("agent_response_event").path("agent_response").asText("");
-            if (!text.isBlank()) {
+            boolean sent;
+            synchronized (sendLock) {
+              sent = userMessageSent;
+            }
+            if (!sent) {
+              sendUserMessageOnce(webSocket);
+            } else if (!text.isBlank()) {
               reply.complete(text);
             }
           }
           case "error" -> reply.completeExceptionally(
-              new ElevenLabsException("Agent error event: " + node.toString()));
+              new ElevenLabsException("Agent error event: " + node));
           default -> {}
         }
       } catch (IOException e) {
@@ -176,8 +228,12 @@ public class ElevenLabsWebSocketAgentClient implements ElevenLabsAgentClient {
 
     @Override
     public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-      reply.completeExceptionally(
-          new ElevenLabsException("Socket closed before response: " + statusCode + " " + reason));
+      String detail = "Socket closed before response: " + statusCode + " " + reason;
+      if (textOnly && statusCode == 1008 && reason != null && reason.toLowerCase().contains("override")) {
+        reply.completeExceptionally(new OverrideRejectedException(detail));
+      } else {
+        reply.completeExceptionally(new ElevenLabsException(detail));
+      }
       return null;
     }
 
